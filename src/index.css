@@ -1,0 +1,47 @@
+@import "tailwindcss";
+
+@layer base {
+  html {
+    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    scroll-behavior: smooth;
+  }
+
+  body {
+    padding-bottom: env(safe-area-inset-bottom);
+  }
+}
+
+/* Live voice waveform bars */
+@keyframes voice-wave {
+  0%, 100% {
+    transform: scaleY(0.3);
+  }
+  50% {
+    transform: scaleY(1);
+  }
+}
+
+.animate-voice-bar-1 {
+  animation: voice-wave 0.7s ease-in-out infinite;
+}
+.animate-voice-bar-2 {
+  animation: voice-wave 0.7s ease-in-out 0.15s infinite;
+}
+.animate-voice-bar-3 {
+  animation: voice-wave 0.7s ease-in-out 0.3s infinite;
+}
+.animate-voice-bar-4 {
+  animation: voice-wave 0.7s ease-in-out 0.45s infinite;
+}
+.animate-voice-bar-5 {
+  animation: voice-wave 0.7s ease-in-out 0.2s infinite;
+}
+
+@media print {
+  .no-print {
+    display: none !important;
+  }
+  .print-only {
+    display: block !important;
+  }
+}

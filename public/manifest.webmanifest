@@ -1,0 +1,9 @@
+{
+  "name": "KwaraCare Triage & Stock",
+  "short_name": "KwaraCare",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#0f766e",
+  "description": "Primary Healthcare & Rural Clinic Triage + Stock-Out Alert Assistant with Two-Way Voice AI for Kwara State PHCs"
+}
