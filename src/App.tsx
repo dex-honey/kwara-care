@@ -1,30 +1,35 @@
-import { useCallback, useMemo, useState } from 'react';
-import {
-  ClipboardPlus,
-  MapPin,
-  Package,
-  Phone,
-  RotateCcw,
-  ShieldCheck,
-  UserCheck,
-} from 'lucide-react';
-import { AlertRecord, TriageInput, TriageRecord, VoiceCommandIntent } from './types';
+import { useCallback, useEffect, useMemo, useState } from 'react';
+import { StaffUser, initials, useAuth } from './auth/auth';
+import { LoginScreen } from './components/LoginScreen';
+import { AnimatePresence, MotionConfig, motion } from 'motion/react';
+import { Activity, ArrowLeftRight, Bell, Building2, ClipboardCheck, House, LogOut, Package, RefreshCw, RotateCcw, Users, Volume2, VolumeX, WifiOff } from 'lucide-react';
+import { OutbreakScreen } from './components/OutbreakScreen';
+import { detectOutbreaks, OutbreakSignal, SYNDROMES, signalSentence } from './engine/outbreak';
+import { InstallButton } from './components/InstallButton';
+import { AlertRecord, DispensedItem, StockBatch, TriageInput, TriageRecord, VoiceCommandIntent } from './types';
 import { useKwaraCareStore } from './store/useKwaraCareStore';
+import { newDraft, nextStep, answerStep, isCancel, toTriageInput, TriageDraft } from './voice/triageDialogue';
 import { useVoiceAgent, VoiceActionOutcome } from './hooks/useVoiceAgent';
-import { getStockStatus } from './engine/triageEngine';
+import { evaluateTriage, getStockStatus } from './engine/triageEngine';
 import { findMatchingClinic, findMatchingInventoryItem } from './voice/intentParser';
-import { TopNav } from './components/TopNav';
-import { KpiSummary } from './components/KpiSummary';
-import { TriageModule } from './components/TriageModule';
-import { InventoryModule } from './components/InventoryModule';
-import { CoordinatorDashboard } from './components/CoordinatorDashboard';
 import { ReferralNoteModal } from './components/ReferralNoteModal';
-import { VoiceAssistantBar } from './components/VoiceAssistantBar';
+import { VoiceAssistant } from './components/VoiceAssistant';
+import { TriageFlow } from './components/TriageFlow';
+import { PatientSheet } from './components/patients';
+import { HomeScreen, PatientsScreen, StockScreen } from './components/screens';
+import { OIC_ACTOR, ShareStockScreen, StateAlertsScreen, StateClinicsScreen } from './components/stateScreens';
+import { ReviewScreen } from './components/ReviewScreen';
+import { TransferSuggestion } from './engine/stock';
+import { Screen, Sheet, Toast, ToastTone } from './components/ui';
 
-export default function App() {
+function ClinicApp({ user, onSignOut }: { user: StaffUser; onSignOut: () => void }) {
   const {
     state,
     isOnline,
+    pendingSync,
+    syncing,
+    lastSynced,
+    sendOutbreakNotice,
     selectedClinic,
     clinicTriageRecords,
     clinicInventory,
@@ -33,40 +38,32 @@ export default function App() {
     addTriageRecord,
     updateTriageStatus,
     adjustStock,
+    recordDispensed,
+    transferStock,
     updateAlertStatus,
     approveDispatchForClinic,
     resetDemoData,
   } = useKwaraCareStore();
 
-  const [workerTab, setWorkerTab] = useState<'triage' | 'inventory'>('triage');
-  const [highlightedTriageId, setHighlightedTriageId] = useState<string | null>(null);
-  const [highlightedItemId, setHighlightedItemId] = useState<string | null>(null);
+  // The signed-in account decides the view and, for nurses, the clinic
+  useEffect(() => {
+    setRole(user.role);
+    if (user.clinicId) setSelectedClinicId(user.clinicId);
+  }, [user, setRole, setSelectedClinicId]);
+
+  const [profileOpen, setProfileOpen] = useState(false);
+  const [workerTab, setWorkerTab] = useState<'home' | 'patients' | 'stock' | 'review'>('home');
+  const [stateTab, setStateTab] = useState<'alerts' | 'outbreaks' | 'clinics' | 'share'>('alerts');
+  const [openPatientId, setOpenPatientId] = useState<string | null>(null);
+  const [triageOpen, setTriageOpen] = useState(false);
   const [referralRecord, setReferralRecord] = useState<TriageRecord | null>(null);
-  const [resetNotice, setResetNotice] = useState(false);
+  const [toast, setToast] = useState<{ text: string; tone: ToastTone } | null>(null);
+  const notify = useCallback((text: string, tone: ToastTone = 'success') => setToast({ text, tone }), []);
 
   const activeAlerts = useMemo(
     () => state.alerts.filter((a) => a.status === 'Active' || a.status === 'Acknowledged'),
     [state.alerts]
   );
-
-  // KPI metrics adapt cleanly to active role scope (clinic vs state-wide)
-  const kpis = useMemo(() => {
-    const triageScope =
-      state.role === 'health_worker' ? clinicTriageRecords : state.triageRecords;
-    const stockScope =
-      state.role === 'health_worker' ? clinicInventory : state.inventory;
-
-    return {
-      scopeLabel:
-        state.role === 'health_worker'
-          ? `${selectedClinic.name} (${selectedClinic.lga} LGA)`
-          : `All ${state.clinics.length} Monitored Kwara PHCs`,
-      triagedToday: triageScope.length,
-      highRiskReferrals: triageScope.filter((t) => t.result.severity === 'CRITICAL').length,
-      lowStockItems: stockScope.filter((i) => getStockStatus(i) === 'LOW').length,
-      criticalStockOuts: stockScope.filter((i) => getStockStatus(i) === 'CRITICAL').length,
-    };
-  }, [clinicInventory, clinicTriageRecords, selectedClinic, state.clinics.length, state.inventory, state.role, state.triageRecords]);
 
   // Build live spoken briefing text
   const buildBriefingText = useCallback((): string => {
@@ -124,17 +121,62 @@ export default function App() {
     return parts.join(' ');
   }, [activeAlerts, clinicInventory, clinicTriageRecords, selectedClinic, state.clinics, state.inventory, state.role, state.triageRecords]);
 
+  const outbreakSignals = useMemo(() => detectOutbreaks(state.clinics, state.triageRecords), [state.clinics, state.triageRecords]);
+  const outbreakAlerts = outbreakSignals.filter((x) => x.level === 'alert').length;
+
+  // Voice triage with follow-up questions: ask what is missing, then log the patient
+  const runVoiceTriage = useCallback(
+    (draft: TriageDraft, prefix = ''): VoiceActionOutcome => {
+      const step = nextStep(draft);
+      if (!step) {
+        const record = addTriageRecord(toTriageInput(draft), 'voice');
+        setWorkerTab('patients');
+        setOpenPatientId(record.id);
+        const sev = record.result.severity;
+        return {
+          spokenResponse: `${prefix}${record.result.spokenAlert}`,
+          severity: sev === 'CRITICAL' ? 'critical' : sev === 'MODERATE' ? 'warning' : 'success',
+        };
+      }
+      setOpenPatientId(null); // keep the question in view
+      return {
+        spokenResponse: `${prefix}${step.question}`,
+        severity: 'info',
+        followUp: {
+          label: `Question ${draft.log.length + 1}`,
+          options: step.options,
+          onAnswer: (answer) => {
+            if (isCancel(answer)) return { spokenResponse: 'Okay, stopped. This patient was not logged.', severity: 'info' };
+            const { draft: next, understood } = answerStep(step, answer, draft);
+            if (!understood && !next.asked.includes(step.id)) {
+              return runVoiceTriage(next, 'Sorry, I did not catch that. ');
+            }
+            const nowRed = next.symptoms.length > draft.symptoms.length && evaluateTriage(toTriageInput(next)).severity === 'CRITICAL';
+            return runVoiceTriage(next, understood ? (nowRed ? 'That is a danger sign. ' : '') : 'I will skip that. ');
+          },
+          onCancel: () => ({ spokenResponse: 'Okay, stopped. This patient was not logged.', severity: 'info' }),
+        },
+      };
+    },
+    [addTriageRecord]
+  );
+
   // Execute parsed voice command intents against live app state
   const handleVoiceIntent = useCallback(
     (intent: VoiceCommandIntent): VoiceActionOutcome => {
+      const clinicOnly = ['TRIAGE_PATIENT', 'DISPENSE_STOCK', 'RESTOCK_ITEM', 'CHECK_STOCK'];
+      const stateOnly = ['READ_ALERTS', 'QUERY_STOCK_OUTS', 'APPROVE_DISPATCH', 'QUERY_OUTBREAKS'];
+      if (user.role === 'coordinator' && clinicOnly.includes(intent.type)) {
+        return { spokenResponse: 'That command is for clinic staff. Sign in with a clinic account to log patients or stock.', severity: 'info' };
+      }
+      if (user.role === 'health_worker' && stateOnly.includes(intent.type)) {
+        return { spokenResponse: 'That command is for the state coordinator.', severity: 'info' };
+      }
+
       switch (intent.type) {
         case 'SWITCH_ROLE': {
-          setRole(intent.role);
           return {
-            spokenResponse:
-              intent.role === 'coordinator'
-                ? 'Switched to State Health Coordinator Command Center.'
-                : `Switched to Clinic Health Worker view for ${selectedClinic.name}.`,
+            spokenResponse: `You are signed in as ${user.name}. Sign out to use a different account.`,
             severity: 'info',
           };
         }
@@ -147,33 +189,20 @@ export default function App() {
         }
 
         case 'TRIAGE_PATIENT': {
-          setRole('health_worker');
-          setWorkerTab('triage');
-          const record = addTriageRecord(
-            {
-              ageGroup: intent.ageGroup,
-              sex: intent.sex,
-              symptoms: intent.symptoms,
-              vitals: intent.vitals,
-              notes: intent.notes,
-            },
-            'voice'
-          );
-          setHighlightedTriageId(record.id);
-          return {
-            spokenResponse: record.result.spokenAlert,
-            severity:
-              record.result.severity === 'CRITICAL'
-                ? 'critical'
-                : record.result.severity === 'MODERATE'
-                  ? 'warning'
-                  : 'success',
-          };
+          const draft = newDraft({
+            ageGroup: intent.ageGroup,
+            sex: intent.sex,
+            ageStated: intent.ageStated,
+            symptoms: intent.symptoms,
+            vitals: intent.vitals,
+            intake: intent.rawText,
+          });
+          return runVoiceTriage(draft, nextStep(draft) ? 'Okay. ' : '');
         }
 
         case 'DISPENSE_STOCK': {
           setRole('health_worker');
-          setWorkerTab('inventory');
+          setWorkerTab('stock');
           const match = findMatchingInventoryItem(intent.itemQuery, clinicInventory);
           if (!match) {
             return {
@@ -182,7 +211,6 @@ export default function App() {
             };
           }
           if (match.currentStock === 0) {
-            setHighlightedItemId(match.id);
             return {
               spokenResponse: `${match.name} is already out of stock at ${selectedClinic.name} with 0 ${match.unit} remaining. An alert is active for the State Coordinator.`,
               severity: 'critical',
@@ -196,7 +224,6 @@ export default function App() {
           if (!outcome) {
             return { spokenResponse: 'Unable to update stock right now.', severity: 'warning' };
           }
-          setHighlightedItemId(match.id);
           const actualDispensed = outcome.previousStock - outcome.newStock;
           const status = getStockStatus(outcome.item);
 
@@ -220,7 +247,7 @@ export default function App() {
 
         case 'RESTOCK_ITEM': {
           setRole('health_worker');
-          setWorkerTab('inventory');
+          setWorkerTab('stock');
           const match = findMatchingInventoryItem(intent.itemQuery, clinicInventory);
           if (!match) {
             return {
@@ -236,7 +263,6 @@ export default function App() {
           if (!outcome) {
             return { spokenResponse: 'Unable to log restock right now.', severity: 'warning' };
           }
-          setHighlightedItemId(match.id);
           return {
             spokenResponse: `Restocked ${intent.quantity} ${match.unit} of ${match.name} at ${selectedClinic.name}. New balance is ${outcome.newStock} ${match.unit}.`,
             severity: 'success',
@@ -253,8 +279,7 @@ export default function App() {
             };
           }
           setRole('health_worker');
-          setWorkerTab('inventory');
-          setHighlightedItemId(match.id);
+          setWorkerTab('stock');
           const status = getStockStatus(match);
           const statusWord =
             status === 'CRITICAL'
@@ -284,6 +309,16 @@ export default function App() {
           return {
             spokenResponse: `There are ${activeAlerts.length} active alerts across Kwara State. Top escalations: ${summary}`,
             severity: activeAlerts.some((a) => a.severity === 'CRITICAL') ? 'critical' : 'warning',
+          };
+        }
+
+        case 'QUERY_OUTBREAKS': {
+          setStateTab('outbreaks');
+          const flagged = outbreakSignals.filter((x) => x.level !== 'normal');
+          if (flagged.length === 0) return { spokenResponse: 'No LGA shows an unusual rise in cases.', severity: 'success' };
+          return {
+            spokenResponse: `${flagged.length === 1 ? 'One warning' : `${flagged.length} warnings`}. ${flagged.map(signalSentence).join(' ')}`,
+            severity: flagged.some((x) => x.level === 'alert') ? 'critical' : 'warning',
           };
         }
 
@@ -356,332 +391,431 @@ export default function App() {
       adjustStock,
       approveDispatchForClinic,
       buildBriefingText,
+      user,
       clinicInventory,
       selectedClinic,
       setRole,
       state.clinics,
       state.inventory,
+      outbreakSignals,
+      runVoiceTriage,
     ]
   );
 
   const voice = useVoiceAgent({ onIntent: handleVoiceIntent });
 
-  // Touch UI handlers that also trigger proactive spoken guidance/alerts
-  const handleTouchTriageSubmit = (input: TriageInput): TriageRecord => {
+  // Touch actions: spoken feedback plus an on-screen confirmation
+  const toneFor = (sev: TriageRecord['result']['severity']): ToastTone =>
+    sev === 'CRITICAL' ? 'critical' : sev === 'MODERATE' ? 'warning' : 'success';
+
+  const handleTriageSubmit = (input: TriageInput): TriageRecord => {
     const created = addTriageRecord(input, 'touch');
-    setHighlightedTriageId(created.id);
-    if (created.result.severity === 'CRITICAL') {
-      voice.speak(created.result.spokenAlert, { severity: 'critical' });
-    } else if (created.result.severity === 'MODERATE') {
-      voice.speak(created.result.spokenAlert, { severity: 'warning' });
-    } else {
-      voice.speak(created.result.spokenAlert, { severity: 'success' });
-    }
+    voice.speak(created.result.spokenAlert, { severity: toneFor(created.result.severity) });
     return created;
   };
 
-  const handleTouchDispense = (itemId: string, quantity: number) => {
+  const handleDispense = (itemId: string, quantity: number) => {
     const outcome = adjustStock(itemId, -quantity, selectedClinic.leadNurse);
     if (!outcome) return;
-    setHighlightedItemId(itemId);
-    const actual = outcome.previousStock - outcome.newStock;
-    const status = getStockStatus(outcome.item);
-
+    const given = outcome.previousStock - outcome.newStock;
+    const { item } = outcome;
+    const status = getStockStatus(item);
     if (status === 'CRITICAL') {
-      voice.speak(
-        `Warning: ${outcome.item.name} at ${selectedClinic.name} has reached 0 ${outcome.item.unit}. Critical stock-out alert sent to State Coordinator.`,
-        { severity: 'critical' }
-      );
+      notify(`${item.name} is now out of stock. The coordinator has been alerted.`, 'critical');
+      voice.speak(`Warning: ${item.name} at ${selectedClinic.name} has reached 0 ${item.unit}. Critical stock-out alert sent to State Coordinator.`, {
+        severity: 'critical',
+      });
     } else if (status === 'LOW') {
-      voice.speak(
-        `Logged ${actual} ${outcome.item.unit} of ${outcome.item.name} dispensed. Warning: stock is now at ${outcome.newStock} ${outcome.item.unit}, below reorder threshold. Alert sent to State Coordinator.`,
-        { severity: 'warning' }
-      );
+      notify(`Gave ${given} ${item.unit}. Only ${outcome.newStock} left, coordinator alerted.`, 'warning');
+      voice.speak(`Logged ${given} ${item.unit} of ${item.name} dispensed. Stock is now ${outcome.newStock}, below reorder threshold.`, {
+        severity: 'warning',
+      });
+    } else {
+      notify(`Gave ${given} ${item.unit}. ${outcome.newStock} left.`);
     }
   };
 
-  const handleTouchRestock = (itemId: string, quantity: number) => {
-    const outcome = adjustStock(itemId, quantity, selectedClinic.leadNurse);
+  const handleVisitDispense = (recordId: string, items: { itemId: string; quantity: number }[]) => {
+    const given: DispensedItem[] = [];
+    const warnings: string[] = [];
+    const at = new Date().toISOString();
+    for (const { itemId, quantity } of items) {
+      const outcome = adjustStock(itemId, -quantity, user.name);
+      if (!outcome) continue;
+      const qty = outcome.previousStock - outcome.newStock;
+      if (qty <= 0) continue;
+      given.push({ itemId, name: outcome.item.name, quantity: qty, unit: outcome.item.unit, at });
+      const status = getStockStatus(outcome.item);
+      if (status !== 'HEALTHY') warnings.push(status === 'CRITICAL' ? `${outcome.item.name} is now out of stock` : `${outcome.item.name} is low`);
+    }
+    if (given.length === 0) return;
+    recordDispensed(recordId, given);
+    if (warnings.length) {
+      notify(`Recorded. ${warnings.join('. ')}. The coordinator has been alerted.`, 'warning');
+    } else {
+      notify(`Recorded ${given.length === 1 ? '1 medicine' : `${given.length} medicines`} and took them from stock.`);
+    }
+  };
+
+  const handleRestock = (itemId: string, quantity: number, batch?: StockBatch) => {
+    const outcome = adjustStock(itemId, quantity, user.name, batch ? [batch] : undefined);
     if (!outcome) return;
-    setHighlightedItemId(itemId);
-    voice.speak(
-      `Restocked ${quantity} ${outcome.item.unit} of ${outcome.item.name}. Current balance is now ${outcome.newStock} ${outcome.item.unit}.`,
-      { severity: 'success' }
-    );
+    notify(`Added ${quantity} ${outcome.item.unit}. Now ${outcome.newStock} on hand.`);
+    voice.speak(`Restocked ${quantity} ${outcome.item.unit} of ${outcome.item.name}. Balance is now ${outcome.newStock}.`, {
+      severity: 'success',
+    });
   };
 
-  const handleCoordinatorDispatch = (alert: AlertRecord) => {
-    updateAlertStatus(
-      alert.id,
-      'Restock Dispatched',
-      'State Health Coordinator',
-      'Approved restock dispatch from Kwara Central Medical Store.'
-    );
-    voice.speak(
-      `Restock dispatch approved for ${alert.clinicName} in ${alert.lga} L G A for ${
-        alert.itemName ?? alert.title
-      }.`,
-      { severity: 'success' }
-    );
+  const handleDispatch = (alert: AlertRecord) => {
+    updateAlertStatus(alert.id, 'Restock Dispatched', 'State Health Coordinator', 'Approved restock dispatch from Kwara Central Medical Store.');
+    notify(`Restock sent to ${alert.clinicName}.`);
+    voice.speak(`Restock dispatch approved for ${alert.clinicName}.`, { severity: 'success' });
   };
 
-  const handleCoordinatorAcknowledge = (alert: AlertRecord) => {
-    updateAlertStatus(
-      alert.id,
-      'Acknowledged',
-      'State Health Coordinator',
-      'Acknowledged escalation and contacted facility lead.'
-    );
-    voice.speak(`Alert acknowledged for ${alert.clinicName}.`, { severity: 'info' });
+  const handleAcknowledge = (alert: AlertRecord) => {
+    updateAlertStatus(alert.id, 'Acknowledged', 'State Health Coordinator', 'Acknowledged escalation and contacted facility lead.');
+    notify(`Marked as seen: ${alert.clinicName}.`, 'info');
   };
 
-  const handleCoordinatorResolve = (alert: AlertRecord) => {
-    updateAlertStatus(
-      alert.id,
-      'Resolved',
-      'State Health Coordinator',
-      'Marked escalation resolved after clinic confirmation.'
-    );
-    voice.speak(`Alert marked resolved for ${alert.clinicName}.`, { severity: 'success' });
+  const handleResolve = (alert: AlertRecord) => {
+    updateAlertStatus(alert.id, 'Resolved', 'State Health Coordinator', 'Marked escalation resolved after clinic confirmation.');
+    notify(`Resolved: ${alert.clinicName}.`);
   };
 
-  const handleSpeakBriefing = () => {
-    voice.speak(buildBriefingText(), { force: false, severity: 'info' });
+  const handleApproveRequest = (alert: AlertRecord) => {
+    updateAlertStatus(alert.id, 'Acknowledged', `${OIC_ACTOR}, ${user.name}`, 'Restock request approved by facility officer-in-charge.');
+    notify(`Approved. The state coordinator will see it.`);
+  };
+
+  const handleWarn = (sig: OutbreakSignal) => {
+    sendOutbreakNotice({ lga: sig.lga, syndrome: sig.syndrome, message: `${signalSentence(sig)} ${SYNDROMES[sig.syndrome].advice}` });
+    notify(`Warning sent to ${sig.clinics.length === 1 ? '1 clinic' : `${sig.clinics.length} clinics`} in ${sig.lga}.`);
+  };
+
+  // Tell the user when changes made offline have synced
+  useEffect(() => {
+    if (lastSynced) notify(`Back online. ${lastSynced.count === 1 ? '1 change' : `${lastSynced.count} changes`} synced.`, 'info');
+  }, [lastSynced, notify]);
+
+  const handleTransfer = (s: TransferSuggestion) => {
+    const done = transferStock(s.from.item.id, s.to.item.id, s.quantity, 'State Health Coordinator');
+    if (!done) {
+      notify('Could not move stock. The source clinic no longer has enough.', 'warning');
+      return;
+    }
+    notify(`Moving ${done.quantity} ${s.to.item.unit} from ${s.from.clinic.name} to ${s.to.clinic.name}.`);
   };
 
   const handleResetDemo = () => {
     resetDemoData();
-    setHighlightedTriageId(null);
-    setHighlightedItemId(null);
-    setResetNotice(true);
-    setTimeout(() => setResetNotice(false), 3000);
-    voice.speak('Demo data has been reset to initial Kwara State P H C records.', {
-      severity: 'info',
-    });
+    setOpenPatientId(null);
+    notify('Demo data restored.', 'info');
   };
 
+  const speakRecord = (r: TriageRecord) => voice.speak(r.result.spokenAlert, { force: true, severity: toneFor(r.result.severity) });
+
+  const openPatient = clinicTriageRecords.find((r) => r.id === openPatientId) ?? null;
+  const isWorker = state.role === 'health_worker';
+  const isOic = user.access === 'oic';
+  const pendingApprovals = state.alerts.filter(
+    (a) => a.clinicId === selectedClinic.id && (a.type === 'STOCK_OUT' || a.type === 'LOW_STOCK') && a.status === 'Active' && !a.trail.some((e) => e.actor.startsWith(OIC_ACTOR))
+  ).length;
+  const lowOrOut = clinicInventory.filter((i) => getStockStatus(i) !== 'HEALTHY').length;
+
+  const tabs = isWorker
+    ? ([
+        ['home', 'Home', House, 0],
+        ['patients', 'Patients', Users, clinicTriageRecords.filter((r) => r.status === 'Waiting').length],
+        ['stock', 'Stock', Package, lowOrOut],
+        ...(isOic ? ([['review', 'Review', ClipboardCheck, pendingApprovals]] as const) : []),
+      ] as const)
+    : ([
+        ['alerts', 'Alerts', Bell, activeAlerts.length],
+        ['outbreaks', 'Outbreaks', Activity, outbreakAlerts],
+        ['clinics', 'Clinics', Building2, 0],
+        ['share', 'Share stock', ArrowLeftRight, 0],
+      ] as const);
+  const currentTab = isWorker ? workerTab : stateTab;
+
   return (
-    <div className="min-h-screen bg-slate-50 pb-48 sm:pb-44">
-      <TopNav
-        role={state.role}
-        onRoleChange={setRole}
-        clinics={state.clinics}
-        selectedClinicId={state.selectedClinicId}
-        onClinicChange={(id) => {
-          setSelectedClinicId(id);
-          setHighlightedTriageId(null);
-          setHighlightedItemId(null);
-        }}
-        muted={voice.muted}
-        onToggleMute={voice.toggleMute}
-        isOnline={isOnline}
-        activeAlertCount={activeAlerts.length}
-      />
-
-      <main className="mx-auto max-w-7xl space-y-5 px-3 pt-4 sm:px-6 sm:pt-6">
-        {/* Facility Context Banner (Health Worker) or State Overview Banner (Coordinator) */}
-        {state.role === 'health_worker' ? (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-teal-200/80 bg-gradient-to-r from-teal-800 to-teal-700 px-4 py-3.5 text-white shadow-xs sm:px-5">
-            <div>
-              <div className="flex flex-wrap items-center gap-2">
-                <span className="rounded-full bg-white/15 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wide text-teal-100">
-                  Active Facility
-                </span>
-                <span className="text-sm font-extrabold sm:text-base">
-                  {selectedClinic.name}
-                </span>
-              </div>
-              <div className="mt-1 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-teal-100">
-                <span className="inline-flex items-center gap-1">
-                  <MapPin className="h-3.5 w-3.5" />
-                  {selectedClinic.lga} LGA &bull; {selectedClinic.ward}
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <UserCheck className="h-3.5 w-3.5" />
-                  {selectedClinic.leadNurse}
-                </span>
-                <span className="inline-flex items-center gap-1">
-                  <Phone className="h-3.5 w-3.5" />
-                  Referral: {selectedClinic.referralHospital} ({selectedClinic.distanceToReferralKm} km)
-                </span>
-              </div>
-            </div>
-
-            {/* Module Sub-tabs for Health Worker */}
-            <div className="flex rounded-xl bg-teal-900/50 p-1 ring-1 ring-white/15">
-              <button
-                type="button"
-                onClick={() => setWorkerTab('triage')}
-                className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3.5 text-xs font-bold transition sm:text-sm ${
-                  workerTab === 'triage'
-                    ? 'bg-white text-teal-900 shadow-xs'
-                    : 'text-teal-100 hover:bg-white/10'
-                }`}
-              >
-                <ClipboardPlus className="h-4 w-4" />
-                <span>Patient Triage</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setWorkerTab('inventory')}
-                className={`inline-flex min-h-[38px] items-center gap-1.5 rounded-lg px-3.5 text-xs font-bold transition sm:text-sm ${
-                  workerTab === 'inventory'
-                    ? 'bg-white text-teal-900 shadow-xs'
-                    : 'text-teal-100 hover:bg-white/10'
-                }`}
-              >
-                <Package className="h-4 w-4" />
-                <span>Drugs &amp; Vaccines</span>
-                {kpis.criticalStockOuts + kpis.lowStockItems > 0 && (
-                  <span
-                    className={`rounded-full px-1.5 py-0.5 text-[10px] font-extrabold ${
-                      kpis.criticalStockOuts > 0
-                        ? 'bg-red-600 text-white'
-                        : 'bg-amber-400 text-amber-950'
-                    }`}
-                  >
-                    {kpis.criticalStockOuts + kpis.lowStockItems}
-                  </span>
-                )}
-              </button>
-            </div>
-          </div>
-        ) : (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800 bg-slate-900 px-4 py-3.5 text-white shadow-xs sm:px-5">
-            <div>
-              <div className="flex items-center gap-2">
-                <span className="rounded-full bg-teal-500/20 px-2.5 py-0.5 text-[11px] font-bold uppercase tracking-wide text-teal-300 ring-1 ring-teal-400/30">
-                  KWSPHCDA Command View
-                </span>
-                <span className="text-sm font-extrabold sm:text-base">
-                  State / LGA Health Coordinator Overview
-                </span>
-              </div>
-              <p className="mt-1 text-xs text-slate-300">
-                Monitoring {state.clinics.length} Primary Healthcare Centres across Ilorin East, Baruten, Ifelodun, Edu &amp; Offa LGAs.
-              </p>
-            </div>
-            <span className="rounded-xl bg-white/10 px-3 py-1.5 text-xs font-semibold text-teal-200">
-              {activeAlerts.length} Open Escalations
+    <MotionConfig reducedMotion="user">
+      <div className="min-h-dvh pb-28">
+        {/* Top bar */}
+        <header className="sticky top-0 z-30 bg-bg/85 backdrop-blur-md no-print">
+          <div className="mx-auto flex max-w-2xl items-center gap-2 px-4 py-3">
+            <span className="flex h-9 w-9 items-center justify-center rounded-xl bg-brand text-sm font-extrabold text-white" aria-hidden="true">
+              K
             </span>
-          </div>
-        )}
+            <p className="flex-1 text-lg font-extrabold tracking-tight">
+              Kwara<span className="text-brand">Care</span>
+            </p>
 
-        {/* KPI Summary Cards */}
-        <KpiSummary
-          scopeLabel={kpis.scopeLabel}
-          triagedToday={kpis.triagedToday}
-          highRiskReferrals={kpis.highRiskReferrals}
-          lowStockItems={kpis.lowStockItems}
-          criticalStockOuts={kpis.criticalStockOuts}
-          onCardClick={(section) => {
-            if (state.role === 'health_worker') {
-              if (section === 'stock') setWorkerTab('inventory');
-              else if (section === 'triage') setWorkerTab('triage');
-              else if (section === 'alerts') setRole('coordinator');
-            }
+            <InstallButton onInstalled={() => notify('KwaraCare is installed. It works without internet.')} />
+            {!isOnline ? (
+              <span role="status" className="inline-flex items-center gap-1 rounded-full bg-mod-soft px-2.5 py-1 text-xs font-bold text-mod-ink">
+                <WifiOff className="h-3.5 w-3.5" aria-hidden="true" />
+                Offline{pendingSync > 0 && ` · ${pendingSync} to sync`}
+              </span>
+            ) : (
+              syncing && (
+                <span role="status" className="inline-flex items-center gap-1 rounded-full bg-brand-soft px-2.5 py-1 text-xs font-bold text-brand">
+                  <RefreshCw className="h-3.5 w-3.5 animate-spin" aria-hidden="true" />
+                  Syncing
+                </span>
+              )
+            )}
+
+            <button
+              type="button"
+              onClick={voice.toggleMute}
+              aria-label={voice.muted ? 'Turn sound on' : 'Turn sound off'}
+              className="rounded-full p-2.5 text-muted transition hover:bg-surface hover:text-ink"
+            >
+              {voice.muted ? <VolumeX className="h-5 w-5" /> : <Volume2 className="h-5 w-5" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setProfileOpen(true)}
+              aria-label={`Account: ${user.name}`}
+              className="flex h-10 w-10 items-center justify-center rounded-full bg-brand-soft text-sm font-extrabold text-brand ring-2 ring-surface transition hover:bg-brand-mid active:scale-95"
+            >
+              {initials(user.name)}
+            </button>
+          </div>
+        </header>
+
+        <main className="mx-auto max-w-2xl px-4 pt-3">
+          <AnimatePresence mode="wait">
+            {isWorker && workerTab === 'home' && (
+              <Screen id="home">
+                <HomeScreen
+                  clinic={selectedClinic}
+                  records={clinicTriageRecords}
+                  inventory={clinicInventory}
+                  userName={user.name}
+                  notices={(state.outbreakNotices ?? []).filter((n) => n.lga === selectedClinic.lga)}
+                  onNewPatient={() => setTriageOpen(true)}
+                  onOpenPatient={(r) => setOpenPatientId(r.id)}
+                  onGoPatients={() => setWorkerTab('patients')}
+                  onGoStock={() => setWorkerTab('stock')}
+                />
+              </Screen>
+            )}
+            {isWorker && workerTab === 'patients' && (
+              <Screen id="patients">
+                <PatientsScreen records={clinicTriageRecords} onOpenPatient={(r) => setOpenPatientId(r.id)} onNewPatient={() => setTriageOpen(true)} />
+              </Screen>
+            )}
+            {isWorker && workerTab === 'stock' && (
+              <Screen id="stock">
+                <StockScreen items={clinicInventory} onDispense={handleDispense} onRestock={handleRestock} />
+              </Screen>
+            )}
+            {isWorker && isOic && workerTab === 'review' && (
+              <Screen id="review">
+                <ReviewScreen
+                  clinic={selectedClinic}
+                  records={clinicTriageRecords}
+                  inventory={clinicInventory}
+                  alerts={state.alerts}
+                  onOpenPatient={(r) => setOpenPatientId(r.id)}
+                  onApprove={handleApproveRequest}
+                />
+              </Screen>
+            )}
+            {!isWorker && stateTab === 'outbreaks' && (
+              <Screen id="outbreaks">
+                <OutbreakScreen clinics={state.clinics} records={state.triageRecords} notices={state.outbreakNotices ?? []} onWarn={handleWarn} />
+              </Screen>
+            )}
+            {!isWorker && stateTab === 'share' && (
+              <Screen id="share">
+                <ShareStockScreen clinics={state.clinics} inventory={state.inventory} onTransfer={handleTransfer} />
+              </Screen>
+            )}
+            {!isWorker && stateTab === 'alerts' && (
+              <Screen id="alerts">
+                <StateAlertsScreen
+                  alerts={state.alerts}
+                  triageRecords={state.triageRecords}
+                  inventory={state.inventory}
+                  onDispatch={handleDispatch}
+                  onAcknowledge={handleAcknowledge}
+                  onResolve={handleResolve}
+                />
+              </Screen>
+            )}
+            {!isWorker && stateTab === 'clinics' && (
+              <Screen id="clinics">
+                <StateClinicsScreen clinics={state.clinics} inventory={state.inventory} triageRecords={state.triageRecords} alerts={state.alerts} />
+              </Screen>
+            )}
+          </AnimatePresence>
+
+          <footer className="mt-12 space-y-3 pb-4 text-center text-xs text-muted no-print">
+            <p>Decision support for trained health workers. It does not replace clinical judgement.</p>
+          </footer>
+        </main>
+
+        {/* Bottom tab bar */}
+        <nav aria-label="Main" className="fixed inset-x-0 bottom-0 z-30 border-t border-rule bg-surface/95 pb-[env(safe-area-inset-bottom)] backdrop-blur-md no-print">
+          <div className="mx-auto flex max-w-2xl">
+            {tabs.map(([key, label, Icon, badge]) => {
+              const active = currentTab === key;
+              return (
+                <button
+                  key={key}
+                  type="button"
+                  aria-current={active ? 'page' : undefined}
+                  onClick={() => (isWorker ? setWorkerTab(key as typeof workerTab) : setStateTab(key as typeof stateTab))}
+                  className={`relative flex flex-1 flex-col items-center gap-1 py-2.5 text-xs font-bold transition-colors ${
+                    active ? 'text-brand' : 'text-faint hover:text-muted'
+                  }`}
+                >
+                  {active && (
+                    <motion.span layoutId="tab-indicator" className="absolute top-0 h-[3px] w-10 rounded-b-full bg-brand" transition={{ type: 'spring', damping: 30, stiffness: 400 }} />
+                  )}
+                  <span className="relative">
+                    <Icon className="h-6 w-6" strokeWidth={active ? 2.4 : 2} aria-hidden="true" />
+                    {badge > 0 && (
+                      <span className="absolute -right-2.5 -top-1.5 flex h-[18px] min-w-[18px] items-center justify-center rounded-full bg-crit px-1 text-[10px] font-extrabold text-white ring-2 ring-surface">
+                        {badge}
+                      </span>
+                    )}
+                  </span>
+                  {label}
+                </button>
+              );
+            })}
+          </div>
+        </nav>
+
+        <VoiceAssistant
+          role={state.role}
+          isSupported={voice.isSupported}
+          ttsSupported={voice.ttsSupported}
+          isListening={voice.isListening}
+          isSpeaking={voice.isSpeaking}
+          speechRate={voice.speechRate}
+          transcript={voice.transcript}
+          interimTranscript={voice.interimTranscript}
+          lastResponse={voice.lastResponse}
+          lastSeverity={voice.lastSeverity}
+          error={voice.error}
+          commandLog={voice.commandLog}
+          onToggleListen={voice.toggleListening}
+          onStopSpeaking={voice.stopSpeaking}
+          onRateChange={voice.setSpeechRate}
+          onSpeakBriefing={() => voice.speak(buildBriefingText(), { severity: 'info' })}
+          onSubmitCommand={voice.submitTextCommand}
+          onClearError={voice.clearError}
+          followUp={voice.followUp}
+          onCancelFollowUp={voice.cancelFollowUp}
+        />
+
+        <TriageFlow
+          open={triageOpen}
+          records={clinicTriageRecords}
+          inventory={clinicInventory}
+          onDispense={handleVisitDispense}
+          onClose={() => setTriageOpen(false)}
+          onSubmit={handleTriageSubmit}
+          onOpenReferral={(r) => setReferralRecord(r)}
+          onSpeak={speakRecord}
+        />
+
+        <PatientSheet
+          record={openPatient}
+          inventory={clinicInventory}
+          onDispense={handleVisitDispense}
+          onClose={() => setOpenPatientId(null)}
+          onUpdateStatus={(id, st) => {
+            updateTriageStatus(id, st);
+            notify(`Marked as ${st === 'Stabilized' ? 'stabilised' : st.toLowerCase()}.`);
+          }}
+          onOpenReferral={(r) => setReferralRecord(r)}
+          onSpeak={speakRecord}
+        />
+
+        <ReferralNoteModal
+          record={referralRecord}
+          clinic={selectedClinic}
+          onClose={() => setReferralRecord(null)}
+          onMarkReferred={(id) => {
+            updateTriageStatus(id, 'Referred');
+            notify(`Marked as referred to ${selectedClinic.referralHospital}.`);
           }}
         />
 
-        {/* Active Role View */}
-        {state.role === 'health_worker' ? (
-          workerTab === 'triage' ? (
-            <TriageModule
-              clinic={selectedClinic}
-              records={clinicTriageRecords}
-              highlightedRecordId={highlightedTriageId}
-              onSubmitTriage={handleTouchTriageSubmit}
-              onUpdateStatus={updateTriageStatus}
-              onOpenReferral={(rec) => setReferralRecord(rec)}
-              onSpeakText={(text, sev) => voice.speak(text, { force: true, severity: sev })}
-            />
-          ) : (
-            <InventoryModule
-              clinic={selectedClinic}
-              items={clinicInventory}
-              highlightedItemId={highlightedItemId}
-              onDispense={handleTouchDispense}
-              onRestock={handleTouchRestock}
-            />
-          )
-        ) : (
-          <CoordinatorDashboard
-            clinics={state.clinics}
-            alerts={state.alerts}
-            inventory={state.inventory}
-            triageRecords={state.triageRecords}
-            onApproveDispatch={handleCoordinatorDispatch}
-            onAcknowledgeAlert={handleCoordinatorAcknowledge}
-            onResolveAlert={handleCoordinatorResolve}
-          />
-        )}
-
-        {/* Safety Disclaimer & Demo Reset Footer */}
-        <footer className="mt-8 flex flex-col gap-3 rounded-2xl border border-slate-200 bg-white px-4 py-4 text-xs text-slate-600 sm:flex-row sm:items-center sm:justify-between sm:px-5 no-print">
-          <div className="flex items-start gap-2">
-            <ShieldCheck className="mt-0.5 h-4 w-4 shrink-0 text-teal-700" />
-            <div>
-              <p className="font-bold text-slate-800">
-                Decision-support prototype for trained health workers; does not replace clinical judgment.
-              </p>
-              <p className="mt-0.5 text-[11px] text-slate-500">
-                Offline-capable storage active — all triage records, stock adjustments, and dispatch approvals persist automatically in your browser.
-              </p>
+        <Sheet open={profileOpen} onClose={() => setProfileOpen(false)} title={<h2 className="text-xl font-extrabold">Account</h2>}>
+          <div className="space-y-5">
+            <div className="flex items-center gap-4 rounded-2xl bg-sunk p-4">
+              <span className="flex h-14 w-14 shrink-0 items-center justify-center rounded-full bg-brand text-lg font-extrabold text-white">
+                {initials(user.name)}
+              </span>
+              <div className="min-w-0">
+                <p className="truncate text-lg font-extrabold">{user.name}</p>
+                <p className="truncate text-sm text-muted">{user.title}</p>
+                <p className="text-xs text-faint">Staff ID {user.staffId}</p>
+              </div>
             </div>
-          </div>
-
-          <div className="flex items-center gap-2 self-start sm:self-center">
-            {resetNotice && (
-              <span className="text-xs font-bold text-emerald-700">Demo data restored!</span>
+            {isWorker && (
+              <dl className="space-y-2 text-sm">
+                <div className="flex justify-between gap-4">
+                  <dt className="text-muted">Clinic</dt>
+                  <dd className="text-right font-bold">{selectedClinic.name}, {selectedClinic.lga}</dd>
+                </div>
+                <div className="flex justify-between gap-4">
+                  <dt className="text-muted">Refers to</dt>
+                  <dd className="text-right font-bold">{selectedClinic.referralHospital}</dd>
+                </div>
+              </dl>
             )}
             <button
               type="button"
               onClick={handleResetDemo}
-              className="inline-flex min-h-[38px] shrink-0 items-center gap-1.5 rounded-xl border border-slate-300 bg-slate-50 px-3 text-xs font-bold text-slate-700 transition hover:bg-slate-100"
+              className="flex min-h-[48px] w-full items-center justify-center gap-2 rounded-2xl bg-sunk text-base font-bold transition hover:bg-rule active:scale-[0.98]"
             >
-              <RotateCcw className="h-3.5 w-3.5" />
-              <span>Reset Demo Data</span>
+              <RotateCcw className="h-4 w-4" aria-hidden="true" />
+              Reset demo data
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                voice.stopSpeaking();
+                setProfileOpen(false);
+                onSignOut();
+              }}
+              className="flex min-h-[52px] w-full items-center justify-center gap-2 rounded-2xl bg-crit-soft text-base font-bold text-crit-ink transition hover:bg-crit/15 active:scale-[0.98]"
+            >
+              <LogOut className="h-5 w-5" aria-hidden="true" />
+              Sign out
             </button>
           </div>
-        </footer>
-      </main>
+        </Sheet>
 
-      {/* Referral Note Modal */}
-      <ReferralNoteModal
-        record={referralRecord}
-        clinic={selectedClinic}
-        onClose={() => setReferralRecord(null)}
-        onMarkReferred={(recordId) => {
-          updateTriageStatus(recordId, 'Referred');
-          voice.speak(`Patient marked as referred to ${selectedClinic.referralHospital}.`, {
-            severity: 'info',
-          });
-        }}
-      />
+        <Toast message={toast?.text ?? null} tone={toast?.tone ?? 'info'} onDone={() => setToast(null)} />
+      </div>
+    </MotionConfig>
+  );
+}
 
-      {/* Persistent Docked Two-Way Voice AI Assistant Bar */}
-      <VoiceAssistantBar
-        role={state.role}
-        isSupported={voice.isSupported}
-        ttsSupported={voice.ttsSupported}
-        isListening={voice.isListening}
-        isSpeaking={voice.isSpeaking}
-        muted={voice.muted}
-        speechRate={voice.speechRate}
-        transcript={voice.transcript}
-        interimTranscript={voice.interimTranscript}
-        lastResponse={voice.lastResponse}
-        lastSeverity={voice.lastSeverity}
-        error={voice.error}
-        commandLog={voice.commandLog}
-        onToggleListen={voice.toggleListening}
-        onStopSpeaking={voice.stopSpeaking}
-        onToggleMute={voice.toggleMute}
-        onRateChange={voice.setSpeechRate}
-        onSpeakBriefing={handleSpeakBriefing}
-        onSubmitCommand={voice.submitTextCommand}
-        onClearError={voice.clearError}
-      />
-    </div>
+export default function App() {
+  const { user, signIn, signOut } = useAuth();
+  return (
+    <MotionConfig reducedMotion="user">
+      <AnimatePresence mode="wait">
+        {user ? (
+          <motion.div key={user.id} initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0 }} transition={{ duration: 0.25 }}>
+            <ClinicApp user={user} onSignOut={signOut} />
+          </motion.div>
+        ) : (
+          <motion.div key="login" initial={{ opacity: 0 }} animate={{ opacity: 1 }} exit={{ opacity: 0, scale: 0.98 }} transition={{ duration: 0.25 }}>
+            <LoginScreen onSignIn={signIn} />
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </MotionConfig>
   );
 }

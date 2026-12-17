@@ -62,6 +62,37 @@ export const SEED_CLINICS: Clinic[] = [
     leadNurse: 'Nurse Bukola Olanrewaju',
     phone: '+234 809 301 6644',
   },
+  // Second clinics in three LGAs, so stock can be shared within an LGA
+  {
+    id: 'phc-okeoyi',
+    name: 'Oke-Oyi PHC',
+    lga: 'Ilorin East',
+    ward: 'Oke-Oyi Ward',
+    referralHospital: 'General Hospital Ilorin',
+    distanceToReferralKm: 18,
+    leadNurse: 'Nurse Halimat Salman',
+    phone: '+234 803 555 0141',
+  },
+  {
+    id: 'phc-gwanara',
+    name: 'Gwanara PHC',
+    lga: 'Baruten',
+    ward: 'Gwanara Ward',
+    referralHospital: 'General Hospital Okuta',
+    distanceToReferralKm: 45,
+    leadNurse: 'Mallam Sule Gani',
+    phone: '+234 806 555 0172',
+  },
+  {
+    id: 'phc-tsaragi',
+    name: 'Tsaragi PHC',
+    lga: 'Edu',
+    ward: 'Tsaragi Ward',
+    referralHospital: 'General Hospital Lafiagi',
+    distanceToReferralKm: 22,
+    leadNurse: 'Nurse Rakiya Usman',
+    phone: '+234 805 555 0193',
+  },
 ];
 
 interface StockTemplate {
@@ -170,29 +201,66 @@ const CLINIC_STOCK_LEVELS: Record<string, Record<string, number>> = {
   'phc-share': { act: 16, amox: 22, ors: 5, pcm: 30, oxy: 12, tt: 4, penta: 13, rdt: 40 },
   'phc-lafiagi': { act: 15, amox: 7, ors: 25, pcm: 21, oxy: 11, tt: 9, penta: 10, rdt: 0 },
   'phc-offa': { act: 31, amox: 35, ors: 42, pcm: 40, oxy: 8, tt: 16, penta: 21, rdt: 55 },
+  // Surpluses that match shortages at the neighbouring clinic in the same LGA
+  'phc-okeoyi': { act: 5, amox: 30, ors: 40, pcm: 35, oxy: 18, tt: 14, penta: 20, rdt: 45 },
+  'phc-gwanara': { act: 30, amox: 20, ors: 26, pcm: 30, oxy: 28, tt: 15, penta: 32, rdt: 38 },
+  'phc-tsaragi': { act: 20, amox: 42, ors: 30, pcm: 28, oxy: 14, tt: 12, penta: 16, rdt: 62 },
 };
+
+/**
+ * Days until the older batch expires, for batches that should raise an expiry warning in the demo.
+ * Everything else gets comfortable dates.
+ */
+const NEAR_EXPIRY: Record<string, number> = {
+  'phc-okelele-amox': 21,
+  'phc-okelele-pcm': 52,
+  'phc-kosubosu-ors': 84,
+  'phc-offa-act': 26,
+  'phc-tsaragi-rdt': 40,
+  'phc-share-penta': 70,
+};
+
+function isoInDays(days: number) {
+  return new Date(Date.now() + days * 86_400_000).toISOString().slice(0, 10);
+}
+
+/** Split a stock count into two batches: an older one (expires first) and a newer one. */
+function makeBatches(itemId: string, key: string, total: number, seed: number) {
+  if (total <= 0) return [];
+  const older = Math.max(1, Math.round(total * 0.4));
+  const newer = total - older;
+  const olderDays = NEAR_EXPIRY[itemId] ?? 150 + (seed % 7) * 25;
+  const code = key.toUpperCase();
+  const batches = [{ batchNo: `${code}-${2410 + (seed % 9)}`, quantity: older, expiryDate: isoInDays(olderDays) }];
+  if (newer > 0) batches.push({ batchNo: `${code}-${2502 + (seed % 7)}`, quantity: newer, expiryDate: isoInDays(olderDays + 240) });
+  return batches;
+}
 
 export function createSeedState(): KwaraCareState {
   const inventory: InventoryItem[] = [];
 
-  for (const clinic of SEED_CLINICS) {
+  SEED_CLINICS.forEach((clinic, ci) => {
     const levels = CLINIC_STOCK_LEVELS[clinic.id];
-    for (const tpl of ITEM_TEMPLATES) {
+    ITEM_TEMPLATES.forEach((tpl, ti) => {
+      const id = `${clinic.id}-${tpl.key}`;
+      const stock = levels[tpl.key] ?? 15;
+      const batches = makeBatches(id, tpl.key, stock, ci * 3 + ti);
       inventory.push({
-        id: `${clinic.id}-${tpl.key}`,
+        id,
         clinicId: clinic.id,
         name: tpl.name,
         aliases: tpl.aliases,
         category: tpl.category,
         unit: tpl.unit,
-        currentStock: levels[tpl.key] ?? 15,
+        currentStock: stock,
         reorderThreshold: tpl.reorderThreshold,
         maxStock: tpl.maxStock,
-        expiryDate: tpl.expiryDate,
+        expiryDate: batches[0]?.expiryDate ?? tpl.expiryDate,
+        batches,
         lastUpdated: minutesAgo(35),
       });
-    }
-  }
+    });
+  });
 
   const getClinic = (id: string) => SEED_CLINICS.find((c) => c.id === id)!;
 

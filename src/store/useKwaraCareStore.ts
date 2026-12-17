@@ -1,8 +1,11 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertRecord,
+  DispensedItem,
   InventoryItem,
+  StockBatch,
   KwaraCareState,
+  OutbreakNotice,
   TriageInput,
   TriageRecord,
   TriageStatus,
@@ -10,8 +13,11 @@ import {
 } from '../types';
 import { createSeedState } from '../data/seedData';
 import { evaluateTriage, getStockStatus } from '../engine/triageEngine';
+import { addDays, earliestExpiry, mergeBatches, takeFefo } from '../engine/stock';
 
-const STORAGE_KEY = 'kwaracare_triage_stock_v1';
+// v2 adds stock batches, extra clinics and dispensed items
+const STORAGE_KEY = 'kwaracare_triage_stock_v2';
+const SYNC_KEY = 'kwaracare_pending_sync';
 
 function loadInitialState(): KwaraCareState {
   if (typeof window === 'undefined') return createSeedState();
@@ -56,6 +62,42 @@ export function useKwaraCareStore() {
       // ignore storage quota errors
     }
   }, [state]);
+
+  // Offline queue. There is no server yet, so "sync" is simulated: changes made
+  // while offline are counted, and cleared a moment after the connection returns.
+  const [pendingSync, setPendingSync] = useState<number>(() => Number(localStorage.getItem(SYNC_KEY) ?? 0) || 0);
+  const [syncing, setSyncing] = useState(false);
+  const [lastSynced, setLastSynced] = useState<{ count: number; at: number } | null>(null);
+  const lastChangeAt = useRef(0);
+  // Only real data changes count, not which clinic or role is on screen
+  const dataKey = JSON.stringify([state.triageRecords, state.inventory, state.alerts, state.outbreakNotices ?? []]);
+  const lastDataKey = useRef(dataKey);
+
+  useEffect(() => {
+    if (dataKey === lastDataKey.current) return;
+    lastDataKey.current = dataKey;
+    if (!navigator.onLine) {
+      // One action can touch stock and alerts in quick succession: count it once
+      const now = Date.now();
+      if (now - lastChangeAt.current > 500) setPendingSync((n) => n + 1);
+      lastChangeAt.current = now;
+    }
+  }, [dataKey]);
+
+  useEffect(() => {
+    localStorage.setItem(SYNC_KEY, String(pendingSync));
+  }, [pendingSync]);
+
+  useEffect(() => {
+    if (!isOnline || pendingSync === 0) return;
+    setSyncing(true);
+    const t = window.setTimeout(() => {
+      setLastSynced({ count: pendingSync, at: Date.now() });
+      setPendingSync(0);
+      setSyncing(false);
+    }, 1500);
+    return () => window.clearTimeout(t);
+  }, [isOnline, pendingSync]);
 
   // Monitor browser online/offline state
   useEffect(() => {
@@ -196,7 +238,7 @@ export function useKwaraCareStore() {
   }, []);
 
   const adjustStock = useCallback(
-    (itemId: string, delta: number, actorLabel?: string): StockAdjustmentOutcome | null => {
+    (itemId: string, delta: number, actorLabel?: string, incoming?: StockBatch[]): StockAdjustmentOutcome | null => {
       const target = state.inventory.find((i) => i.id === itemId);
       if (!target) return null;
 
@@ -204,9 +246,21 @@ export function useKwaraCareStore() {
       const previousStock = target.currentStock;
       const newStock = Math.max(0, previousStock + delta);
       const now = new Date().toISOString();
+
+      // Batches: give out first-expiry-first-out; deliveries arrive as new batches
+      const batches =
+        delta < 0
+          ? takeFefo(target.batches ?? [], previousStock - newStock).remaining
+          : mergeBatches(
+              target.batches ?? [],
+              incoming ?? [{ batchNo: `RCV-${now.slice(2, 10).replace(/-/g, '')}`, quantity: delta, expiryDate: addDays(365) }]
+            );
+
       const updatedItem: InventoryItem = {
         ...target,
         currentStock: newStock,
+        batches,
+        expiryDate: earliestExpiry(batches, target.expiryDate),
         lastUpdated: now,
       };
 
@@ -383,6 +437,40 @@ export function useKwaraCareStore() {
     [state.alerts]
   );
 
+  /** Record medicines given during a visit (stock is deducted separately with adjustStock). */
+  const recordDispensed = useCallback((recordId: string, items: DispensedItem[]) => {
+    setState((prev) => ({
+      ...prev,
+      triageRecords: prev.triageRecords.map((r) =>
+        r.id === recordId ? { ...r, dispensed: [...(r.dispensed ?? []), ...items] } : r
+      ),
+    }));
+  }, []);
+
+  const sendOutbreakNotice = useCallback((notice: Omit<OutbreakNotice, 'id' | 'sentAt'>) => {
+    setState((prev) => ({
+      ...prev,
+      outbreakNotices: [
+        { ...notice, id: `ob-${Date.now()}`, sentAt: new Date().toISOString() },
+        ...(prev.outbreakNotices ?? []).filter((n) => !(n.lga === notice.lga && n.syndrome === notice.syndrome)),
+      ],
+    }));
+  }, []);
+
+  /** Move stock between clinics, keeping the batches (oldest first) with it. */
+  const transferStock = useCallback(
+    (fromItemId: string, toItemId: string, quantity: number, actor: string) => {
+      const source = state.inventory.find((i) => i.id === fromItemId);
+      if (!source || quantity <= 0) return null;
+      const qty = Math.min(quantity, source.currentStock);
+      const { taken } = takeFefo(source.batches ?? [], qty);
+      const out = adjustStock(fromItemId, -qty, actor);
+      const into = adjustStock(toItemId, qty, actor, taken);
+      return out && into ? { quantity: qty, from: out, to: into } : null;
+    },
+    [state.inventory, adjustStock]
+  );
+
   const resetDemoData = useCallback(() => {
     const fresh = createSeedState();
     setState(fresh);
@@ -396,6 +484,10 @@ export function useKwaraCareStore() {
   return {
     state,
     isOnline,
+    pendingSync,
+    syncing,
+    lastSynced,
+    sendOutbreakNotice,
     selectedClinic,
     clinicTriageRecords,
     clinicInventory,
@@ -406,6 +498,8 @@ export function useKwaraCareStore() {
     adjustStock,
     updateAlertStatus,
     approveDispatchForClinic,
+    recordDispensed,
+    transferStock,
     resetDemoData,
   };
 }

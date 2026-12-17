@@ -46,7 +46,12 @@ function extractQuantity(text: string): number {
   return 1;
 }
 
-function extractAgeGroupAndSex(lower: string): { ageGroup: AgeGroup; sex: Sex } {
+/** True when the words say anything about the patient's age group. */
+export function mentionsAge(lower: string) {
+  return /(pregnant|expectant|antenatal|\banc\b|maternal|expecting|gestation|infant|baby|newborn|neonate|months?\s*old|under\s*(1|one|5|five)|toddler|\bchild\b|\bkid\b|\b\d{1,2}\s*(year|yr)s?\s*old|teen|youth|adolescent|school\s*child|\b(adult|man|woman|elderly)\b)/.test(lower);
+}
+
+export function extractAgeGroupAndSex(lower: string): { ageGroup: AgeGroup; sex: Sex } {
   if (/(pregnant|expectant|antenatal|anc|maternal|expecting|gestation)/.test(lower)) {
     return { ageGroup: 'pregnant', sex: 'Female' };
   }
@@ -66,7 +71,7 @@ function extractAgeGroupAndSex(lower: string): { ageGroup: AgeGroup; sex: Sex } 
   return { ageGroup: 'adult', sex };
 }
 
-function extractSymptoms(lower: string): SymptomId[] {
+export function extractSymptoms(lower: string): SymptomId[] {
   const matched = new Set<SymptomId>();
 
   if (/(difficulty\s*breathing|shortness\s*of\s*breath|fast\s*breathing|can'?t\s*breathe|trouble\s*breathing|breathing\s*difficulty|chest\s*indrawing|dyspnea|gasping)/.test(lower)) {
@@ -202,6 +207,11 @@ export function parseVoiceCommand(rawText: string): VoiceCommandIntent {
     };
   }
 
+  // Outbreak watch
+  if (/\b(outbreaks?|clusters?|epidemics?|surveillance|cholera|lassa|measles)\b/.test(lower)) {
+    return { type: 'QUERY_OUTBREAKS', rawText: text };
+  }
+
   // 3. Query Stock-Outs across Clinics
   if (/(which\s*clinics?|what\s*clinics?|where|list|show).*(stock[\s-]*out|out\s*of\s*stock|empty|critical\s*stock|low\s*stock)/.test(lower) || /stock[\s-]*outs?\s*(across|report|summary)?/.test(lower)) {
     return { type: 'QUERY_STOCK_OUTS', rawText: text };
@@ -257,6 +267,7 @@ export function parseVoiceCommand(rawText: string): VoiceCommandIntent {
       type: 'TRIAGE_PATIENT',
       ageGroup,
       sex,
+      ageStated: mentionsAge(lower),
       symptoms,
       vitals,
       notes: `Voice intake: "${text}"`,
@@ -270,7 +281,23 @@ export function parseVoiceCommand(rawText: string): VoiceCommandIntent {
       type: 'TRIAGE_PATIENT',
       ageGroup,
       sex,
+      ageStated: mentionsAge(lower),
       symptoms,
+      vitals,
+      notes: `Voice intake: "${text}"`,
+      rawText: text,
+    };
+  }
+
+  // "New patient" with no details yet: the assistant asks for them
+  if (/\b(new\s*patient|start\s*triage|triage\s*(a\s*)?patient|register\s*(a\s*)?patient|next\s*patient)\b/.test(lower) || /\b(triage|patient|pregnant|infant|baby|child|woman)\b/.test(lower)) {
+    const { ageGroup, sex } = extractAgeGroupAndSex(lower);
+    return {
+      type: 'TRIAGE_PATIENT',
+      ageGroup,
+      sex,
+      ageStated: mentionsAge(lower),
+      symptoms: [],
       vitals,
       notes: `Voice intake: "${text}"`,
       rawText: text,

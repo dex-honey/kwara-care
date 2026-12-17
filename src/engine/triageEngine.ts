@@ -245,6 +245,21 @@ export function evaluateTriage(input: TriageInput, clinic?: Clinic): TriageResul
     steps.push('Reassess airway, breathing, circulation (ABC), and prepare for urgent referral.');
   }
 
+  // Oxygen saturation (pulse oximeter)
+  if (vitals.spo2 !== undefined && vitals.spo2 < 90) {
+    criticalReasons.push(`Low oxygen saturation (SpO2 ${vitals.spo2}%): hypoxaemia needs oxygen and urgent referral.`);
+    steps.push('Give oxygen if available, keep the patient upright, and recheck SpO2 after 5 minutes.');
+    steps.push(`Refer urgently to ${referralHospital} with oxygen during transfer if possible.`);
+  }
+
+  // Severe acute malnutrition in children 6–59 months (MUAC)
+  if (vitals.muacCm !== undefined && (isInfant || isYoungChild) && vitals.muacCm < 11.5) {
+    criticalReasons.push(`Severe acute malnutrition (MUAC ${vitals.muacCm} cm, below 11.5 cm).`);
+    steps.push('Check for oedema of both feet, appetite (RUTF test) and medical complications.');
+    steps.push('Keep the child warm, give sugar water or feeds to prevent low blood sugar.');
+    steps.push(`Refer to the stabilisation centre at ${referralHospital} if complicated; otherwise enrol in outpatient therapeutic care (OTP).`);
+  }
+
   // Return CRITICAL if any red flag matched
   if (criticalReasons.length > 0) {
     const uniqueSteps = Array.from(new Set(steps));
@@ -304,6 +319,16 @@ export function evaluateTriage(input: TriageInput, clinic?: Clinic): TriageResul
     moderateReasons.push('Severe headache with visual disturbance: check blood pressure and evaluate for hypertension or severe malaria.');
     steps.push('Measure blood pressure immediately and perform Malaria RDT.');
     steps.push('Observe in clinic; escalate to General Hospital if BP ≥ 160/110 or neurological signs develop.');
+  }
+
+  if (vitals.spo2 !== undefined && vitals.spo2 >= 90 && vitals.spo2 < 94) {
+    moderateReasons.push(`Borderline oxygen saturation (SpO2 ${vitals.spo2}%).`);
+    steps.push('Recheck SpO2 at rest; refer if it falls below 90% or breathing worsens.');
+  }
+
+  if (vitals.muacCm !== undefined && (isInfant || isYoungChild) && vitals.muacCm >= 11.5 && vitals.muacCm < 12.5) {
+    moderateReasons.push(`Moderate acute malnutrition (MUAC ${vitals.muacCm} cm).`);
+    steps.push('Enrol in supplementary feeding, counsel the caregiver on feeding, and review in 2 weeks.');
   }
 
   if (isPregnant && symptoms.length > 0) {

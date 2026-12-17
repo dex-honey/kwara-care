@@ -35,6 +35,25 @@ export interface Vitals {
   bpSystolic?: number;
   bpDiastolic?: number;
   pulse?: number;
+  /** Oxygen saturation, % */
+  spo2?: number;
+  weightKg?: number;
+  /** Mid-upper arm circumference, cm (children 6–59 months) */
+  muacCm?: number;
+}
+
+export interface DispensedItem {
+  itemId: string;
+  name: string;
+  quantity: number;
+  unit: string;
+  at: string;
+}
+
+export interface StockBatch {
+  batchNo: string;
+  quantity: number;
+  expiryDate: string;
 }
 
 export interface TriageInput {
@@ -70,6 +89,7 @@ export interface TriageRecord {
   status: TriageStatus;
   createdAt: string;
   loggedVia: 'touch' | 'voice';
+  dispensed?: DispensedItem[];
 }
 
 export type InventoryCategory =
@@ -90,7 +110,9 @@ export interface InventoryItem {
   currentStock: number;
   reorderThreshold: number;
   maxStock: number;
+  /** Earliest expiry across batches that still hold stock */
   expiryDate: string;
+  batches: StockBatch[];
   lastUpdated: string;
 }
 
@@ -138,6 +160,8 @@ export type VoiceCommandIntent =
       type: 'TRIAGE_PATIENT';
       ageGroup: AgeGroup;
       sex: Sex;
+      /** False when age was not mentioned and adult is only a default. */
+      ageStated: boolean;
       symptoms: SymptomId[];
       vitals: Vitals;
       notes: string;
@@ -169,6 +193,10 @@ export type VoiceCommandIntent =
       rawText: string;
     }
   | {
+      type: 'QUERY_OUTBREAKS';
+      rawText: string;
+    }
+  | {
       type: 'APPROVE_DISPATCH';
       clinicQuery: string;
       itemQuery?: string;
@@ -192,7 +220,7 @@ export interface VoiceLogEntry {
   id: string;
   timestamp: string;
   command: string;
-  intentType: VoiceCommandIntent['type'];
+  intentType: VoiceCommandIntent['type'] | 'FOLLOW_UP';
   response: string;
   severity?: 'info' | 'warning' | 'critical' | 'success';
 }
@@ -204,4 +232,14 @@ export interface KwaraCareState {
   triageRecords: TriageRecord[];
   inventory: InventoryItem[];
   alerts: AlertRecord[];
+  /** Outbreak warnings the coordinator has sent to clinics in an LGA. */
+  outbreakNotices?: OutbreakNotice[];
+}
+
+export interface OutbreakNotice {
+  id: string;
+  lga: string;
+  syndrome: 'diarrhoea' | 'fever' | 'breathing' | 'rash';
+  message: string;
+  sentAt: string;
 }

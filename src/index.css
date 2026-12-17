@@ -1,47 +1,115 @@
 @import "tailwindcss";
+@import "@fontsource-variable/atkinson-hyperlegible-next";
+
+/*
+  KwaraCare palette: white surfaces, deep health-green brand.
+  Red / amber / green are kept for patient severity and stock level.
+*/
+@theme {
+  --font-sans: "Atkinson Hyperlegible Next Variable", "Segoe UI", system-ui, sans-serif;
+
+  --color-bg: #f3f6f4;
+  --color-surface: #ffffff;
+  --color-sunk: #f3f6f4;
+  --color-ink: #14231d;
+  --color-muted: #5f6f68;
+  --color-faint: #95a39c;
+  --color-rule: #e3e9e6;
+  --color-rule-strong: #c9d3ce;
+
+  /* Brand (also used for actions) */
+  --color-brand: #0b5a43;
+  --color-brand-hover: #084634;
+  --color-brand-soft: #e6f2ed;
+  --color-brand-mid: #cfe6dc;
+  --color-act: #0b5a43;
+  --color-act-hover: #084634;
+  --color-act-soft: #e6f2ed;
+
+  --color-crit: #d92d20;
+  --color-crit-ink: #9b1c13;
+  --color-crit-soft: #fdecea;
+  --color-mod: #f2b705;
+  --color-mod-ink: #7a4a00;
+  --color-mod-soft: #fff6d6;
+  --color-ok: #17a05d;
+  --color-ok-ink: #0b6b3c;
+  --color-ok-soft: #e3f6ec;
+
+  --shadow-card: 0 1px 2px rgb(20 35 29 / 0.05), 0 4px 16px -4px rgb(20 35 29 / 0.08);
+  --shadow-float: 0 12px 32px -8px rgb(11 90 67 / 0.45);
+  --shadow-sheet: 0 -8px 40px -8px rgb(20 35 29 / 0.25);
+}
 
 @layer base {
   html {
-    font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-    scroll-behavior: smooth;
+    font-family: var(--font-sans);
+    -webkit-text-size-adjust: 100%;
+    -webkit-tap-highlight-color: transparent;
   }
 
   body {
-    padding-bottom: env(safe-area-inset-bottom);
+    background: var(--color-bg);
+    color: var(--color-ink);
+  }
+
+  :focus-visible {
+    outline: 3px solid var(--color-brand);
+    outline-offset: 2px;
+  }
+
+  button:not(:disabled) {
+    cursor: pointer;
   }
 }
 
-/* Live voice waveform bars */
+/* Listening rings around the mic */
+@keyframes mic-ring {
+  from {
+    transform: scale(1);
+    opacity: 0.5;
+  }
+  to {
+    transform: scale(1.9);
+    opacity: 0;
+  }
+}
+
+.mic-ring {
+  animation: mic-ring 1.4s ease-out infinite;
+}
+
 @keyframes voice-wave {
-  0%, 100% {
-    transform: scaleY(0.3);
+  0%,
+  100% {
+    transform: scaleY(0.35);
   }
   50% {
     transform: scaleY(1);
   }
 }
 
-.animate-voice-bar-1 {
-  animation: voice-wave 0.7s ease-in-out infinite;
+.voice-bar {
+  animation: voice-wave 0.8s ease-in-out infinite;
+  transform-origin: center;
 }
-.animate-voice-bar-2 {
-  animation: voice-wave 0.7s ease-in-out 0.15s infinite;
-}
-.animate-voice-bar-3 {
-  animation: voice-wave 0.7s ease-in-out 0.3s infinite;
-}
-.animate-voice-bar-4 {
-  animation: voice-wave 0.7s ease-in-out 0.45s infinite;
-}
-.animate-voice-bar-5 {
-  animation: voice-wave 0.7s ease-in-out 0.2s infinite;
+
+@media (prefers-reduced-motion: reduce) {
+  .mic-ring,
+  .voice-bar {
+    animation: none;
+  }
 }
 
 @media print {
   .no-print {
     display: none !important;
   }
-  .print-only {
-    display: block !important;
-  }
+}
+
+.no-scrollbar {
+  scrollbar-width: none;
+}
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
 }

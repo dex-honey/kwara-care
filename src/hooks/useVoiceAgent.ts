@@ -39,9 +39,19 @@ declare global {
   }
 }
 
+export interface VoiceFollowUp {
+  /** Shown above the quick replies, e.g. "Question 2". */
+  label: string;
+  options: string[];
+  onAnswer: (answer: string) => VoiceActionOutcome;
+  onCancel: () => VoiceActionOutcome;
+}
+
 export interface VoiceActionOutcome {
   spokenResponse: string;
   severity?: 'info' | 'warning' | 'critical' | 'success';
+  /** When set, the assistant waits for a reply instead of a new command. */
+  followUp?: VoiceFollowUp;
 }
 
 interface UseVoiceAgentOptions {
@@ -65,6 +75,12 @@ export function useVoiceAgent({ onIntent }: UseVoiceAgentOptions) {
   const [lastSeverity, setLastSeverity] = useState<'info' | 'warning' | 'critical' | 'success'>('info');
   const [error, setError] = useState<string | null>(null);
   const [commandLog, setCommandLog] = useState<VoiceLogEntry[]>([]);
+
+  const [followUp, setFollowUp] = useState<VoiceFollowUp | null>(null);
+  const followUpRef = useRef<VoiceFollowUp | null>(null);
+  /** True when the last reply came through the mic, so the next question listens by itself. */
+  const handsFreeRef = useRef(false);
+  const startListeningRef = useRef<() => void>(() => {});
 
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const onIntentRef = useRef(onIntent);
@@ -134,13 +150,15 @@ export function useVoiceAgent({ onIntent }: UseVoiceAgentOptions) {
     setIsSpeaking(false);
   }, []);
 
-  const speak = useCallback((text: string, opts?: { force?: boolean; severity?: 'info' | 'warning' | 'critical' | 'success' }) => {
+  const speak = useCallback((text: string, opts?: { force?: boolean; severity?: 'info' | 'warning' | 'critical' | 'success'; onDone?: () => void }) => {
     if (!text) return;
     setLastResponse(text);
     if (opts?.severity) setLastSeverity(opts.severity);
 
-    if (mutedRef.current && !opts?.force) return;
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) return;
+    if ((mutedRef.current && !opts?.force) || typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      opts?.onDone?.();
+      return;
+    }
 
     try {
       window.speechSynthesis.cancel();
@@ -153,7 +171,10 @@ export function useVoiceAgent({ onIntent }: UseVoiceAgentOptions) {
       if (chosen) utterance.voice = chosen;
 
       utterance.onstart = () => setIsSpeaking(true);
-      utterance.onend = () => setIsSpeaking(false);
+      utterance.onend = () => {
+        setIsSpeaking(false);
+        opts?.onDone?.();
+      };
       utterance.onerror = () => setIsSpeaking(false);
 
       window.speechSynthesis.speak(utterance);
@@ -171,9 +192,13 @@ export function useVoiceAgent({ onIntent }: UseVoiceAgentOptions) {
       setInterimTranscript('');
       setError(null);
 
-      const intent = parseVoiceCommand(cleaned);
-      const outcome = onIntentRef.current(intent);
+      // A reply to a follow-up question goes to that question, not the command parser
+      const pending = followUpRef.current;
+      const intent = pending ? null : parseVoiceCommand(cleaned);
+      const outcome = pending ? pending.onAnswer(cleaned) : onIntentRef.current(intent!);
       const severity = outcome.severity ?? 'info';
+      followUpRef.current = outcome.followUp ?? null;
+      setFollowUp(outcome.followUp ?? null);
 
       setLastResponse(outcome.spokenResponse);
       setLastSeverity(severity);
@@ -182,16 +207,44 @@ export function useVoiceAgent({ onIntent }: UseVoiceAgentOptions) {
           id: `vlog-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
           timestamp: new Date().toISOString(),
           command: cleaned,
-          intentType: intent.type,
+          intentType: intent?.type ?? 'FOLLOW_UP',
           response: outcome.spokenResponse,
           severity,
         },
         ...prev.slice(0, 14),
       ]);
 
-      speak(outcome.spokenResponse, { severity });
+      const listenAgain = outcome.followUp && handsFreeRef.current;
+      speak(outcome.spokenResponse, {
+        severity,
+        // Hands-free: after asking, open the mic for the answer
+        onDone: listenAgain ? () => window.setTimeout(() => followUpRef.current && startListeningRef.current(), 250) : undefined,
+      });
     },
     [speak]
+  );
+
+  const cancelFollowUp = useCallback(() => {
+    const pending = followUpRef.current;
+    if (!pending) return;
+    followUpRef.current = null;
+    setFollowUp(null);
+    try {
+      recognitionRef.current?.abort();
+    } catch {
+      // ignore
+    }
+    const outcome = pending.onCancel();
+    speak(outcome.spokenResponse, { severity: outcome.severity ?? 'info' });
+  }, [speak]);
+
+  /** Typed commands and button taps: the next question will not open the mic by itself. */
+  const submitTyped = useCallback(
+    (text: string) => {
+      handsFreeRef.current = false;
+      executeCommand(text);
+    },
+    [executeCommand]
   );
 
   const stopListening = useCallback(() => {
@@ -268,6 +321,7 @@ export function useVoiceAgent({ onIntent }: UseVoiceAgentOptions) {
         setIsListening(false);
         setInterimTranscript('');
         if (finalCaptured.trim()) {
+          handsFreeRef.current = true;
           executeCommand(finalCaptured.trim());
         }
       };
@@ -279,6 +333,10 @@ export function useVoiceAgent({ onIntent }: UseVoiceAgentOptions) {
       setError('Could not start microphone capture. Use the quick command chips or text box instead.');
     }
   }, [executeCommand, stopSpeaking]);
+
+  useEffect(() => {
+    startListeningRef.current = startListening;
+  }, [startListening]);
 
   const toggleListening = useCallback(() => {
     if (isListening) {
@@ -335,7 +393,9 @@ export function useVoiceAgent({ onIntent }: UseVoiceAgentOptions) {
     toggleMute,
     setSpeechRate,
     setSelectedVoiceURI,
-    submitTextCommand: executeCommand,
+    submitTextCommand: submitTyped,
+    followUp,
+    cancelFollowUp,
     clearError: () => setError(null),
   };
 }
